@@ -1,6 +1,7 @@
 import { lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  Alert,
   Button,
   Card,
   Col,
@@ -43,7 +44,7 @@ import { withHostEndpoints } from '@/lib/hosts/host-link';
 import AppSidebar from '@/layouts/AppSidebar';
 const TextModal = lazy(() => import('@/components/feedback/TextModal'));
 import type { TextModalTab } from '@/components/feedback/TextModal';
-const PromptModal = lazy(() => import('@/components/feedback/PromptModal'));
+const JsonEditor = lazy(() => import('@/components/form/JsonEditor'));
 
 import { useInbounds } from './useInbounds';
 import { InboundList } from './list';
@@ -185,16 +186,7 @@ export default function InboundsPage() {
   const [textJson, setTextJson] = useState(false);
   const [textTabs, setTextTabs] = useState<TextModalTab[] | undefined>(undefined);
 
-  const [promptOpen, setPromptOpen] = useState(false);
-  const [promptTitle, setPromptTitle] = useState('');
-  const [promptOkText, setPromptOkText] = useState('OK');
-  const [promptType, setPromptType] = useState<'textarea' | 'input'>('textarea');
-  const [promptInitial, setPromptInitial] = useState('');
-  const [promptJson, setPromptJson] = useState(false);
-  const [promptLoading, setPromptLoading] = useState(false);
-  const [promptHandler, setPromptHandler] = useState<
-    ((value: string) => Promise<boolean | void> | boolean | void) | null
-  >(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   const hostOverrideFor = useCallback(
     (dbInbound: DBInbound | null) => {
@@ -225,43 +217,6 @@ export default function InboundsPage() {
       setTextOpen(true);
     },
     [],
-  );
-
-  const openPrompt = useCallback(
-    (opts: {
-      title: string;
-      okText?: string;
-      type?: 'textarea' | 'input';
-      value?: string;
-      json?: boolean;
-      confirm: (value: string) => Promise<boolean | void> | boolean | void;
-    }) => {
-      setPromptTitle(opts.title);
-      setPromptOkText(opts.okText || t('confirm'));
-      setPromptType(opts.type || 'textarea');
-      setPromptInitial(opts.value || '');
-      setPromptJson(opts.json || false);
-      setPromptHandler(() => opts.confirm);
-      setPromptOpen(true);
-    },
-    [t],
-  );
-
-  const onPromptConfirm = useCallback(
-    async (value: string) => {
-      if (!promptHandler) {
-        setPromptOpen(false);
-        return;
-      }
-      setPromptLoading(true);
-      try {
-        const ok = await promptHandler(value);
-        if (ok !== false) setPromptOpen(false);
-      } finally {
-        setPromptLoading(false);
-      }
-    },
-    [promptHandler],
   );
 
   const projectChildThroughMaster = useCallback(
@@ -439,24 +394,6 @@ export default function InboundsPage() {
     });
   }, [dbInbounds, hydrateInbound, subSettings, openText, t]);
 
-  const importInbound = useCallback(() => {
-    openPrompt({
-      title: t('pages.inbounds.importInbound'),
-      okText: t('pages.inbounds.import'),
-      type: 'textarea',
-      value: '',
-      json: true,
-      confirm: async (value) => {
-        const msg = await HttpUtil.post('/panel/api/inbounds/import', { data: value });
-        if (msg?.success) {
-          await refresh();
-          return true;
-        }
-        return false;
-      },
-    });
-  }, [openPrompt, refresh, t]);
-
   const onAddInbound = useCallback(() => {
     setFormMode('add');
     setFormDbInbound(null);
@@ -597,7 +534,7 @@ export default function InboundsPage() {
     (key: GeneralAction) => {
       switch (key) {
         case 'import':
-          importInbound();
+          setImportOpen(true);
           break;
         case 'export':
           exportAllLinks();
@@ -620,7 +557,7 @@ export default function InboundsPage() {
           messageApi.info(`General action "${key}" — coming in a later 5f subphase`);
       }
     },
-    [modal, importInbound, exportAllLinks, exportAllSubs, refresh, messageApi, t],
+    [modal, exportAllLinks, exportAllSubs, refresh, messageApi, t],
   );
 
   const onRowAction = useCallback(
@@ -893,20 +830,177 @@ export default function InboundsPage() {
             tabs={textTabs}
           />
         </LazyMount>
-        <LazyMount when={promptOpen}>
-          <PromptModal
-            open={promptOpen}
-            onClose={() => setPromptOpen(false)}
-            title={promptTitle}
-            okText={promptOkText}
-            type={promptType}
-            initialValue={promptInitial}
-            loading={promptLoading}
-            json={promptJson}
-            onConfirm={onPromptConfirm}
-          />
-        </LazyMount>
+        {importOpen && (
+          <LazyMount when={importOpen}>
+            <InboundImport onClose={() => setImportOpen(false)} refresh={refresh} />
+          </LazyMount>
+        )}
       </Layout>
     </ConfigProvider>
+  );
+}
+
+function parseInbounds(text: string) {
+  const data: unknown = JSON.parse(text.trim());
+  const items: unknown[] = Array.isArray(data) ? data : [data];
+  if (
+    !items.length ||
+    items.some(
+      (item) =>
+        !item ||
+        typeof item !== 'object' ||
+        !('protocol' in item) ||
+        typeof item.protocol !== 'string' ||
+        !item.protocol.trim(),
+    )
+  ) {
+    throw new Error('Invalid inbound');
+  }
+  return items;
+}
+
+function InboundImport({
+  onClose,
+  refresh,
+}: {
+  onClose: () => void;
+  refresh: () => Promise<unknown>;
+}) {
+  const { t, i18n } = useTranslation();
+  const ru = i18n.language.startsWith('ru');
+  const [value, setValue] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState('');
+  const invalid = ru
+    ? 'Нужен JSON с подключением или массивом подключений. Проверьте поле protocol в каждой записи.'
+    : 'Expected a JSON inbound or array of inbounds with a protocol field in each entry.';
+  const hint = ru
+    ? 'Выберите или перетащите один файл .json или .txt'
+    : 'Select or drop one .json or .txt file';
+
+  async function readFile(files: FileList) {
+    if (busy || !files.length) return;
+    const file = files[0];
+    if (files.length !== 1 || !file || !/\.(json|txt)$/i.test(file.name)) {
+      setError(hint);
+      return;
+    }
+    setBusy(true);
+    try {
+      const text = await file.text();
+      parseInbounds(text);
+      setValue(text.trim());
+      setError('');
+    } catch {
+      setError(invalid);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submit() {
+    if (busy) return;
+    let items: unknown[];
+    try {
+      items = parseInbounds(value);
+    } catch {
+      setError(invalid);
+      return;
+    }
+    setBusy(true);
+    setError('');
+    const failed: unknown[] = [];
+    const numbers: number[] = [];
+    try {
+      for (const [index, item] of items.entries()) {
+        setProgress([index + 1, items.length].join(' / '));
+        try {
+          const result = await HttpUtil.post('/panel/api/inbounds/import', {
+            data: JSON.stringify(item),
+          });
+          if (result?.success) continue;
+        } catch {
+          // A lost response leaves the server-side result unknown. Never retry automatically.
+        }
+        failed.push(item);
+        numbers.push(index + 1);
+      }
+      const count = items.length - failed.length;
+      if (failed.length) {
+        setValue(JSON.stringify(failed.length === 1 ? failed[0] : failed, null, 2));
+        setError(
+          (ru ? 'Импортировано ' : 'Imported ') +
+            count +
+            '/' +
+            items.length +
+            (ru
+              ? '. В редакторе остались записи без подтверждения. Проверьте перед повтором № '
+              : '. Unconfirmed entries remain in the editor. Check before retrying # ') +
+            numbers.join(', '),
+        );
+      } else {
+        if (count > 1) void message.success((ru ? 'Импортировано ' : 'Imported ') + count);
+        onClose();
+      }
+      await refresh();
+    } finally {
+      setProgress('');
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open
+      title={t('pages.inbounds.importInbound')}
+      okText={progress || t('pages.inbounds.import')}
+      cancelText={t('cancel')}
+      onOk={submit}
+      onCancel={onClose}
+      confirmLoading={busy}
+      closable={!busy}
+      keyboard={!busy}
+      mask={{ closable: false }}
+      cancelButtonProps={{ disabled: busy }}
+    >
+      <div
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault();
+          void readFile(e.dataTransfer.files);
+        }}
+        style={{ marginBottom: 12 }}
+      >
+        <label
+          style={{
+            display: 'block',
+            padding: 16,
+            border: '1px dashed currentColor',
+            borderRadius: 8,
+          }}
+        >
+          {hint}
+          <input
+            type="file"
+            accept=".json,.txt"
+            disabled={busy}
+            style={{ display: 'block', marginTop: 8, maxWidth: '100%' }}
+            onChange={(e) => {
+              if (e.target.files) void readFile(e.target.files);
+              e.target.value = '';
+            }}
+          />
+        </label>
+      </div>
+      {error && <Alert type="error" showIcon title={error} />}
+      <JsonEditor
+        value={value}
+        readOnly={busy}
+        onChange={setValue}
+        minHeight="240px"
+        maxHeight="60vh"
+      />
+    </Modal>
   );
 }
