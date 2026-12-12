@@ -470,7 +470,7 @@ export default function RoutingTab({
           <Space wrap>
             <Button
               loading={reading}
-              icon={<ImportOutlined />}
+              icon={<ImportOutlined aria-hidden />}
               onClick={() => fileInput.current?.click()}
             >
               {ru ? 'Загрузить из файла' : 'Load from file'}
