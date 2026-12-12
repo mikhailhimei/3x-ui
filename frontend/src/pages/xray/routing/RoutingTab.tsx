@@ -12,7 +12,7 @@ import {
 } from '@ant-design/icons';
 
 import { catTabLabel } from '@/pages/settings/catTabLabel';
-import PromptModal from '@/components/feedback/PromptModal';
+import JsonEditor from '@/components/form/JsonEditor';
 import TextModal from '@/components/feedback/TextModal';
 import { isBalancerLoopbackTag } from '../balancers/balancer-loopback';
 import RoutingBasic from './RoutingBasic';
@@ -24,7 +24,7 @@ import { useRoutingColumns } from './useRoutingColumns';
 import { arrJoin, originalRuleIndex } from './helpers';
 import type { RuleRow } from './types';
 import type { XraySettingsValue, SetTemplate } from '@/hooks/useXraySetting';
-import type { RuleObject } from '@/schemas/routing';
+import { RuleObjectSchema, type RuleObject } from '@/schemas/routing';
 import { usePointerRowReorder } from '@/hooks/usePointerRowReorder';
 import './RoutingTab.css';
 
@@ -45,7 +45,8 @@ export default function RoutingTab({
   subscriptionOutboundTags,
   isMobile,
 }: RoutingTabProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const ru = i18n.language.startsWith('ru');
   const [messageApi, messageContextHolder] = message.useMessage();
   const [modal, modalContextHolder] = Modal.useModal();
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
@@ -156,6 +157,9 @@ export default function RoutingTab({
     return out;
   }, [templateSettings?.routing?.balancers]);
 
+  const [draft, setDraft] = useState('');
+  const [reading, setReading] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportContent, setExportContent] = useState('');
@@ -165,30 +169,37 @@ export default function RoutingTab({
     setExportOpen(true);
   }
 
-  function importRules(value: string) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(value);
-    } catch {
-      messageApi.error(t('pages.xray.importInvalidJson'));
+  async function loadRules(files: FileList) {
+    if (reading || !files.length) return;
+    const file = files[0];
+    if (files.length !== 1 || !/\.(json|txt)$/i.test(file.name)) {
+      messageApi.error(ru ? 'Выберите один файл .json или .txt' : 'Choose one .json or .txt file');
       return;
     }
-    const obj = parsed as { rules?: unknown; routing?: { rules?: unknown } };
-    const list = Array.isArray(parsed)
-      ? parsed
-      : Array.isArray(obj?.rules)
-        ? obj.rules
-        : Array.isArray(obj?.routing?.rules)
-          ? obj.routing!.rules
-          : null;
-    if (!list) {
+    setReading(true);
+    try {
+      const text = (await file.text()).trim();
+      parseRules(text);
+      setDraft(text);
+    } catch {
+      messageApi.error(t('pages.xray.importInvalidJson'));
+    } finally {
+      setReading(false);
+    }
+  }
+
+  function importRules() {
+    let list: RuleObject[];
+    try {
+      list = parseRules(draft);
+    } catch {
       messageApi.error(t('pages.xray.importInvalidJson'));
       return;
     }
     mutate((tt) => {
       if (!tt.routing) tt.routing = { rules: [] };
       if (!Array.isArray(tt.routing.rules)) tt.routing.rules = [];
-      tt.routing.rules.push(...(list as RuleObject[]));
+      for (const rule of list) tt.routing.rules.push(rule);
     });
     setImportOpen(false);
   }
@@ -355,7 +366,10 @@ export default function RoutingTab({
                           key: 'import',
                           icon: <ImportOutlined aria-hidden />,
                           label: t('pages.xray.importRules'),
-                          onClick: () => setImportOpen(true),
+                          onClick: () => {
+                            setDraft('');
+                            setImportOpen(true);
+                          },
                         },
                         {
                           key: 'export',
@@ -426,15 +440,62 @@ export default function RoutingTab({
         onClose={() => setRuleModalOpen(false)}
         onConfirm={onRuleConfirm}
       />
-      <PromptModal
+      <Modal
         open={importOpen}
-        onClose={() => setImportOpen(false)}
+        onCancel={() => setImportOpen(false)}
         title={t('pages.xray.importRules')}
         okText={t('pages.xray.importRules')}
-        type="textarea"
-        json
-        onConfirm={importRules}
-      />
+        cancelText={t('cancel')}
+        onOk={importRules}
+        mask={{ closable: false }}
+        closable={!reading}
+        keyboard={!reading}
+        cancelButtonProps={{ disabled: reading }}
+        okButtonProps={{ disabled: reading }}
+        destroyOnHidden
+      >
+        <div
+          style={{
+            marginBottom: 12,
+            padding: 12,
+            border: '1px dashed currentColor',
+            borderRadius: 8,
+          }}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            void loadRules(e.dataTransfer.files);
+          }}
+        >
+          <Space wrap>
+            <Button
+              loading={reading}
+              icon={<ImportOutlined aria-hidden />}
+              onClick={() => fileInput.current?.click()}
+            >
+              {ru ? 'Загрузить из файла' : 'Load from file'}
+            </Button>
+            {ru ? 'или перетащите сюда .json или .txt' : 'or drop a .json or .txt file here'}
+          </Space>
+          <input
+            hidden
+            type="file"
+            accept=".json,.txt"
+            ref={fileInput}
+            onChange={(e) => {
+              if (e.target.files) void loadRules(e.target.files);
+              e.target.value = '';
+            }}
+          />
+        </div>
+        <JsonEditor
+          value={draft}
+          onChange={setDraft}
+          readOnly={reading}
+          minHeight="240px"
+          maxHeight="60vh"
+        />
+      </Modal>
       <TextModal
         open={exportOpen}
         onClose={() => setExportOpen(false)}
@@ -445,4 +506,19 @@ export default function RoutingTab({
       />
     </>
   );
+}
+
+function parseRules(text: string): RuleObject[] {
+  const data = JSON.parse(text);
+  const list: unknown[] = Array.isArray(data)
+    ? data
+    : (data?.rules ?? data?.routing?.rules ?? [data]);
+  if (!Array.isArray(list) || !list.length) throw new Error('Expected routing rules');
+  return list.map((item) => {
+    const rule = RuleObjectSchema.parse(item);
+    if (!rule.outboundTag?.trim() && !rule.balancerTag?.trim())
+      throw new Error('Missing routing target');
+    // Preserve extension fields that the panel schema does not know about.
+    return { ...(item as RuleObject), ...rule };
+  });
 }
